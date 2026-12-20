@@ -5,7 +5,8 @@ type User = { id: string; username: string; isAdmin: boolean; isSuperAdmin: bool
 type AuthStatus = { needsDatabaseSetup: boolean; needsSetup: boolean; siteName: string; user?: User };
 type Server = { id: string; name: string; endpoint: string; status: string; configRevision: number; publicIps: string[]; platform: string; architecture: string; fullMapping: boolean };
 type Client = { id: string; serverId: string; name: string; platform: string; status: string };
-type Mapping = { id: string; serverId: string; clientId: string; protocol: "tcp" | "udp" | "both"; mappingType: "port" | "full"; publicIp: string; publicPort: number; targetHost: string; targetPort: number; excludedPorts?: string; accessMode: "public" | "allowlist"; allowedIps?: string; priority: number; status: string; occupiedByMappingId?: string };
+type Mapping = { id: string; serverId: string; clientId: string; protocol: "tcp" | "udp" | "both"; mappingType: "port" | "full"; publicIp: string; publicPort: number; targetHost: string; targetPort: number; note?: string; excludedPorts?: string; accessMode: "public" | "allowlist"; allowedIps?: string; priority: number; status: string; occupiedByMappingId?: string };
+type ConfigPullLog = { id: number; statusCode: number; revision?: number; createdAt: string };
 type AuditLog = { id: number; action: string; resourceType: string; resourceId: string; detail: string; createdAt: string };
 type DownloadTarget = { role: "server"; server: Server } | { role: "client"; client: Client };
 
@@ -237,7 +238,78 @@ function relativeTime(value: string) {
   const days = Math.floor(hours / 24);
   return `${days} 天前`;
 }
-function Servers({ servers, loading, onCreate, onDownload, onDelete }: { servers: Server[]; loading: boolean; onCreate: () => void; onDownload: (server: Server) => void; onDelete: (server: Server) => void }) { return <><header><div><h1>服务端</h1><p>每条记录对应一台公网服务器，创建记录后可随时单独下载程序包。</p></div><button className="primary" onClick={onCreate}>创建服务端</button></header><section className="panel"><div className="table-head"><span>名称</span><span>公网接入端点</span><span>状态</span><span>配置/操作</span></div>{loading ? <p className="empty">加载中…</p> : servers.length === 0 ? <p className="empty">尚未创建服务端。</p> : servers.map((server) => <div className="table-row" key={server.id}><div><strong>{server.name}</strong><small>{server.id}</small></div><span>{server.endpoint}</span><span className={`status ${server.status}`}>{server.status === "online" ? "在线" : server.status === "offline" ? "离线" : "待激活"}</span><span>v{server.configRevision} <button className="compact" onClick={() => onDownload(server)}>下载</button> <button className="danger compact" onClick={() => onDelete(server)}>删除</button></span></div>)}</section>{servers.length > 0 && <MappingManager servers={servers} />}</>; }
+function Servers({ servers, loading, onCreate, onDownload, onDelete }: { servers: Server[]; loading: boolean; onCreate: () => void; onDownload: (server: Server) => void; onDelete: (server: Server) => void }) {
+  const [logServer, setLogServer] = useState<Server | null>(null);
+  return <>
+    <header><div><h1>服务端</h1><p>每条记录对应一台公网服务器，创建记录后可随时单独下载程序包。</p></div><button className="primary" onClick={onCreate}>创建服务端</button></header>
+    <section className="panel servers-panel">
+      <div className="table-head"><span>名称</span><span>公网接入端点</span><span>状态</span><span>配置/操作</span></div>
+      {loading ? <p className="empty">加载中…</p> : servers.length === 0 ? <p className="empty">尚未创建服务端。</p> : servers.map((server) => <div className="table-row" key={server.id}>
+        <div><strong>{server.name}</strong><small>{server.id}</small></div>
+        <span>{server.endpoint}</span>
+        <span className={`status ${server.status}`}>{server.status === "online" ? "在线" : server.status === "offline" ? "离线" : "待激活"}</span>
+        <div className="server-actions">
+          <span>v{server.configRevision}</span>
+          <button className="compact" onClick={() => onDownload(server)}>下载</button>
+          <button className="compact" onClick={() => setLogServer(server)}>拉取日志</button>
+          <button className="danger compact" onClick={() => onDelete(server)}>删除</button>
+        </div>
+      </div>)}
+    </section>
+    {servers.length > 0 && <MappingManager servers={servers} />}
+    {logServer && <ConfigPullLogDialog key={logServer.id} server={logServer} onClose={() => setLogServer(null)} />}
+  </>;
+}
+
+function ConfigPullLogDialog({ server, onClose }: { server: Server; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [items, setItems] = useState<ConfigPullLog[]>([]);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  useEffect(() => {
+    const request = new AbortController();
+    const load = async () => {
+      try {
+        const response = await fetch(`/api/v1/servers/${server.id}/config-pull-logs`, { signal: request.signal });
+        if (!response.ok) throw new Error();
+        setItems(await response.json() as ConfigPullLog[]);
+      } catch {
+        if (!request.signal.aborted) setError("无法加载拉取日志，请重试。");
+      } finally {
+        if (!request.signal.aborted) setLoading(false);
+      }
+    };
+    void load();
+    return () => request.abort();
+  }, [server.id, refresh]);
+
+  return <dialog className="modal config-pull-dialog" ref={dialog} aria-labelledby="config-pull-title" onClose={onClose}>
+    <div className="modal-head">
+      <h2 id="config-pull-title">配置拉取日志</h2>
+      <button type="button" className="link" onClick={() => dialog.current?.close()}>关闭</button>
+    </div>
+    <p className="modal-note">{server.name} · 最近 100 条</p>
+    {error && <p className="form-error" role="alert">{error}</p>}
+    <div className="config-pull-list" aria-busy={loading}>
+      {items.length ? <table>
+        <thead><tr><th scope="col">拉取时间</th><th scope="col">配置版本</th><th scope="col">结果</th></tr></thead>
+        <tbody>{items.map((item) => <tr key={item.id}>
+          <td><time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time></td>
+          <td>{item.revision === undefined ? "—" : `v${item.revision}`}</td>
+          <td className={`status ${item.statusCode === 200 ? "online" : ""}`}>{item.statusCode === 200 ? "成功" : `失败（${item.statusCode}）`}</td>
+        </tr>)}</tbody>
+      </table> : !error && <p className="empty">{loading ? "加载中…" : "暂无配置拉取记录。"}</p>}
+    </div>
+    <div className="modal-foot"><button type="button" disabled={loading} onClick={() => {
+      setError("");
+      setLoading(true);
+      setRefresh((value) => value + 1);
+    }}>{loading ? "刷新中…" : "刷新"}</button></div>
+  </dialog>;
+}
 
 function MappingManager({ servers }: { servers: Server[] }) {
   const [serverID, setServerID] = useState(servers[0]?.id ?? "");
@@ -260,7 +332,22 @@ function MappingManager({ servers }: { servers: Server[] }) {
   useEffect(() => { if (serverID) void load(serverID).catch((error) => setMessage(error.message)); }, [serverID]);
   const create = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault(); const formElement = event.currentTarget; const form = new FormData(formElement);
-    const response = await fetch(`/api/v1/servers/${serverID}/mappings`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ clientId: form.get("clientId"), mappingType: form.get("mappingType"), protocol: form.get("protocol"), publicIp: form.get("publicIp"), publicPort: Number(form.get("publicPort")), targetHost: form.get("targetHost"), targetPort: Number(form.get("targetPort")), excludedPorts: form.get("excludedPorts"), priority: Number(form.get("priority")) }) });
+    const response = await fetch(`/api/v1/servers/${serverID}/mappings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clientId: form.get("clientId"),
+        mappingType: form.get("mappingType"),
+        protocol: form.get("protocol"),
+        publicIp: form.get("publicIp"),
+        publicPort: Number(form.get("publicPort")),
+        targetHost: form.get("targetHost"),
+        targetPort: Number(form.get("targetPort")),
+        note: form.get("note"),
+        excludedPorts: form.get("excludedPorts"),
+        priority: Number(form.get("priority")),
+      }),
+    });
     const payload = await response.json() as { error?: string };
     if (!response.ok) { setMessage(payload.error ?? "创建映射失败"); return; }
     setMessage("映射已保存，服务端下次拉取配置后生效。"); await load(serverID); formElement.reset();
@@ -297,12 +384,14 @@ function MappingManager({ servers }: { servers: Server[] }) {
       <label>目标地址<input name="targetHost" defaultValue="127.0.0.1" required /></label>
       {mappingType === "port" ? <label>目标端口<input name="targetPort" type="number" min="1" max="65535" required /></label> : <label>保留端口<input name="excludedPorts" placeholder="22,3389,8000-8010" /><small>隧道端口自动保留</small></label>}
       <label>优先级<input name="priority" type="number" defaultValue="0" /></label>
+      <label>备注（选填）<input name="note" placeholder="如 NAS 管理后台" /></label>
       <button className="primary">添加映射</button>
     </form>}
     <div className="mapping-list">{mappings.length === 0 ? <p className="empty">暂无映射。</p> : mappings.map((mapping) => <div className="mapping-row" key={mapping.id}>
       <strong>{mapping.mappingType === "full" ? `全映射 · ${mapping.publicIp}` : `${mapping.protocol.toUpperCase()} · ${mapping.publicIp}:${mapping.publicPort}`}</strong>
       <div className="mapping-target">
         <span>{mapping.mappingType === "full" ? `→ ${mapping.targetHost} · 保留 ${mapping.excludedPorts || "无"}` : `→ ${mapping.targetHost}:${mapping.targetPort}`}</span>
+        {mapping.note && <small>备注：{mapping.note}</small>}
         <small title={mapping.clientId}>客户端：{clientNames.get(mapping.clientId) || mapping.clientId}</small>
       </div>
       <span>优先级 {mapping.priority} <button className="compact" onClick={() => void setPriority(mapping, mapping.priority + 1)}>＋</button><button className="compact" onClick={() => void setPriority(mapping, mapping.priority - 1)}>－</button></span>

@@ -57,6 +57,13 @@ type ClientCredential struct {
 	TokenHash string `json:"tokenHash"`
 }
 
+type ConfigPullLog struct {
+	ID         int64     `json:"id"`
+	StatusCode int       `json:"statusCode"`
+	Revision   *int64    `json:"revision,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
 type AuditLog struct {
 	ID           int64     `json:"id"`
 	Action       string    `json:"action"`
@@ -76,6 +83,7 @@ type Mapping struct {
 	PublicPort    int       `json:"publicPort"`
 	TargetHost    string    `json:"targetHost"`
 	TargetPort    int       `json:"targetPort"`
+	Note          string    `json:"note,omitempty"`
 	ExcludedPorts string    `json:"excludedPorts,omitempty"`
 	AccessMode    string    `json:"accessMode"`
 	AllowedIPs    string    `json:"allowedIps,omitempty"`
@@ -133,6 +141,21 @@ func (s *Store) migrate(ctx context.Context) error {
 			owner_user_id TEXT NOT NULL DEFAULT '',
 			created_at TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS config_pull_logs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+			status_code INTEGER NOT NULL,
+			revision INTEGER,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_config_pull_logs_server ON config_pull_logs(server_id, id DESC);
+		CREATE TRIGGER IF NOT EXISTS trim_config_pull_logs AFTER INSERT ON config_pull_logs
+		BEGIN
+			DELETE FROM config_pull_logs
+			WHERE server_id = NEW.server_id AND id <= (
+				SELECT id FROM config_pull_logs WHERE server_id = NEW.server_id ORDER BY id DESC LIMIT 1 OFFSET 100
+			);
+		END;
 		CREATE TABLE IF NOT EXISTS clients (
 			id TEXT PRIMARY KEY,
 			server_id TEXT NOT NULL REFERENCES servers(id),
@@ -155,6 +178,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			public_port INTEGER,
 			target_host TEXT NOT NULL,
 			target_port INTEGER,
+			note TEXT NOT NULL DEFAULT '',
 			priority INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL DEFAULT 'pending',
 			occupied_by_mapping_id TEXT,
@@ -250,7 +274,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := ensureColumn(ctx, s.db, "mappings", "allowed_ips TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
-	return nil
+	return ensureColumn(ctx, s.db, "mappings", "note TEXT NOT NULL DEFAULT ''")
 }
 
 func sqliteTableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -579,11 +603,41 @@ func (s *Store) ServerConfig(ctx context.Context, serverID string) (ServerConfig
 		return result, err
 	}
 	result.Mappings, err = s.ListMappings(ctx, serverID)
+	for i := range result.Mappings {
+		result.Mappings[i].Note = ""
+	}
 	return result, err
 }
 
+func (s *Store) RecordConfigPull(ctx context.Context, serverID string, statusCode int, revision *int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO config_pull_logs (server_id, status_code, revision, created_at) VALUES (?, ?, ?, ?)`, serverID, statusCode, revision, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) ListConfigPullLogs(ctx context.Context, serverID string) ([]ConfigPullLog, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, status_code, revision, created_at FROM config_pull_logs WHERE server_id = ? ORDER BY id DESC`, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ConfigPullLog, 0)
+	for rows.Next() {
+		var item ConfigPullLog
+		var created string
+		if err := rows.Scan(&item.ID, &item.StatusCode, &item.Revision, &created); err != nil {
+			return nil, err
+		}
+		item.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (s *Store) ListMappings(ctx context.Context, serverID string) ([]Mapping, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, server_id, client_id, public_ip, protocol, mapping_type, COALESCE(public_port, 0), target_host, COALESCE(target_port, 0), COALESCE(excluded_ports, ''), COALESCE(access_mode, 'public'), COALESCE(allowed_ips, ''), priority, status, COALESCE(occupied_by_mapping_id, ''), created_at FROM mappings WHERE server_id = ? ORDER BY priority DESC, created_at ASC`, serverID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, server_id, client_id, public_ip, protocol, mapping_type, COALESCE(public_port, 0), target_host, COALESCE(target_port, 0), note, COALESCE(excluded_ports, ''), COALESCE(access_mode, 'public'), COALESCE(allowed_ips, ''), priority, status, COALESCE(occupied_by_mapping_id, ''), created_at FROM mappings WHERE server_id = ? ORDER BY priority DESC, created_at ASC`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -592,7 +646,7 @@ func (s *Store) ListMappings(ctx context.Context, serverID string) ([]Mapping, e
 	for rows.Next() {
 		var item Mapping
 		var created string
-		if err := rows.Scan(&item.ID, &item.ServerID, &item.ClientID, &item.PublicIP, &item.Protocol, &item.MappingType, &item.PublicPort, &item.TargetHost, &item.TargetPort, &item.ExcludedPorts, &item.AccessMode, &item.AllowedIPs, &item.Priority, &item.Status, &item.OccupiedBy, &created); err != nil {
+		if err := rows.Scan(&item.ID, &item.ServerID, &item.ClientID, &item.PublicIP, &item.Protocol, &item.MappingType, &item.PublicPort, &item.TargetHost, &item.TargetPort, &item.Note, &item.ExcludedPorts, &item.AccessMode, &item.AllowedIPs, &item.Priority, &item.Status, &item.OccupiedBy, &created); err != nil {
 			return nil, err
 		}
 		item.CreatedAt, _ = time.Parse(time.RFC3339, created)
@@ -724,6 +778,7 @@ func (s *Store) CreateMapping(ctx context.Context, item Mapping) (Mapping, error
 	} else {
 		return Mapping{}, errors.New("access mode must be public or allowlist")
 	}
+	item.Note = strings.TrimSpace(item.Note)
 	item.CreatedAt = time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -734,7 +789,7 @@ func (s *Store) CreateMapping(ctx context.Context, item Mapping) (Mapping, error
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM clients WHERE id = ? AND server_id = ?`, item.ClientID, item.ServerID).Scan(&exists); err != nil || exists != 1 {
 		return Mapping{}, errors.New("client is not bound to this server")
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO mappings (id, server_id, client_id, public_ip, protocol, mapping_type, public_port, target_host, target_port, excluded_ports, access_mode, allowed_ips, priority, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`, item.ID, item.ServerID, item.ClientID, item.PublicIP, item.Protocol, item.MappingType, nullablePort(item.PublicPort), item.TargetHost, nullablePort(item.TargetPort), item.ExcludedPorts, item.AccessMode, item.AllowedIPs, item.Priority, item.CreatedAt.Format(time.RFC3339)); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO mappings (id, server_id, client_id, public_ip, protocol, mapping_type, public_port, target_host, target_port, note, excluded_ports, access_mode, allowed_ips, priority, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`, item.ID, item.ServerID, item.ClientID, item.PublicIP, item.Protocol, item.MappingType, nullablePort(item.PublicPort), item.TargetHost, nullablePort(item.TargetPort), item.Note, item.ExcludedPorts, item.AccessMode, item.AllowedIPs, item.Priority, item.CreatedAt.Format(time.RFC3339)); err != nil {
 		return Mapping{}, err
 	}
 	if err := s.resolveMappings(ctx, tx, item.ServerID); err != nil {

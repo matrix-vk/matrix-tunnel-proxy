@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -46,6 +47,7 @@ func (a *App) Handler() http.Handler {
 	protected.HandleFunc("POST /api/v1/servers", a.createServer)
 	protected.HandleFunc("DELETE /api/v1/servers/{serverId}", a.deleteServer)
 	protected.HandleFunc("POST /api/v1/servers/{serverId}/download", a.downloadServer)
+	protected.HandleFunc("GET /api/v1/servers/{serverId}/config-pull-logs", a.listConfigPullLogs)
 	protected.HandleFunc("GET /api/v1/servers/{serverId}/clients", a.listClients)
 	protected.HandleFunc("POST /api/v1/servers/{serverId}/clients", a.createClient)
 	protected.HandleFunc("DELETE /api/v1/servers/{serverId}/clients/{clientId}", a.deleteClient)
@@ -122,18 +124,45 @@ func (a *App) serverConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, err)
 		return
 	}
+	status := http.StatusInternalServerError
+	var revision *int64
+	if r.Method == http.MethodGet {
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Second)
+			defer cancel()
+			if err := a.store.RecordConfigPull(ctx, serverID, status, revision); err != nil {
+				log.Printf("record config pull for server %s: %v", serverID, err)
+			}
+		}()
+	}
 	config, err := a.store.ServerConfig(r.Context(), serverID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, err)
+		status = http.StatusNotFound
+		writeError(w, status, err)
 		return
 	}
 	certificatePEM, err := a.currentServerCertificate(r.Context(), serverID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+		writeError(w, status, err)
 		return
 	}
 	config.CertificatePEM = string(certificatePEM)
-	writeJSON(w, http.StatusOK, config)
+	revision = &config.Revision
+	status = http.StatusOK
+	writeJSON(w, status, config)
+}
+
+func (a *App) listConfigPullLogs(w http.ResponseWriter, r *http.Request) {
+	if !a.authorizeServer(w, r) {
+		return
+	}
+	items, err := a.store.ListConfigPullLogs(r.Context(), r.PathValue("serverId"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, items)
 }
 
 func (a *App) currentServerCertificate(ctx context.Context, serverID string) ([]byte, error) {
@@ -452,6 +481,7 @@ func (a *App) createMapping(w http.ResponseWriter, r *http.Request) {
 		PublicPort    int    `json:"publicPort"`
 		TargetHost    string `json:"targetHost"`
 		TargetPort    int    `json:"targetPort"`
+		Note          string `json:"note"`
 		ExcludedPorts string `json:"excludedPorts"`
 		Priority      int    `json:"priority"`
 	}
@@ -481,7 +511,20 @@ func (a *App) createMapping(w http.ResponseWriter, r *http.Request) {
 		request.PublicPort = 0
 		request.TargetPort = 0
 	}
-	item, err := a.store.CreateMapping(r.Context(), Mapping{ID: NewID("map"), ServerID: r.PathValue("serverId"), ClientID: request.ClientID, PublicIP: strings.TrimSpace(request.PublicIP), Protocol: protocolName, MappingType: mappingType, PublicPort: request.PublicPort, TargetHost: strings.TrimSpace(request.TargetHost), TargetPort: request.TargetPort, ExcludedPorts: strings.TrimSpace(request.ExcludedPorts), Priority: request.Priority})
+	item, err := a.store.CreateMapping(r.Context(), Mapping{
+		ID:            NewID("map"),
+		ServerID:      r.PathValue("serverId"),
+		ClientID:      request.ClientID,
+		PublicIP:      strings.TrimSpace(request.PublicIP),
+		Protocol:      protocolName,
+		MappingType:   mappingType,
+		PublicPort:    request.PublicPort,
+		TargetHost:    strings.TrimSpace(request.TargetHost),
+		TargetPort:    request.TargetPort,
+		Note:          request.Note,
+		ExcludedPorts: strings.TrimSpace(request.ExcludedPorts),
+		Priority:      request.Priority,
+	})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
